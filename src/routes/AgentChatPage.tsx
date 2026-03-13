@@ -19,6 +19,7 @@ import {
   Loader2,
   MessageSquarePlus,
   Send,
+  Trash2,
 } from "lucide-react";
 
 import { getAgentById } from "@/data/agents";
@@ -62,6 +63,30 @@ const WORKFLOW_STEPS: Array<{ key: WorkflowStepKey; title: string }> = [
 const SITE_SELECTION_AGENT_ID = "site-selection-planning";
 const SITE_SELECTION_WELCOME_TEXT =
   "你好，我是选址与规划智能体，关于旅居项目的选址规划问题，来问问我吧~";
+
+type TypedAssistantTask = {
+  threadId: string;
+  messageId: string;
+  fullText: string;
+  delayMs: number;
+  tickMs: number;
+  stepMin: number;
+  stepMax: number;
+  dedupeKey?: string;
+};
+
+type TypedAssistantState = {
+  threadId: string;
+  messageId: string;
+  createdAt: string;
+  fullText: string;
+  text: string;
+  dedupeKey?: string;
+};
+
+function randomInt(min: number, max: number) {
+  return Math.floor(min + Math.random() * (max - min + 1));
+}
 
 function createInitialSteps(): WorkflowStep[] {
   return WORKFLOW_STEPS.map((s) => ({
@@ -532,15 +557,30 @@ export default function AgentChatPage() {
   const [pendingFiles, setPendingFiles] = useState<File[]>([]);
 
   const runControllersRef = useRef<Record<string, AbortController | undefined>>({});
-  const welcomeTimersRef = useRef<{ threadId: string; timeoutId?: number; intervalId?: number } | null>(
-    null,
-  );
-  const welcomedThreadIdsRef = useRef<Set<string>>(new Set());
-  const [welcomeTyping, setWelcomeTyping] = useState<{
-    threadId: string;
-    createdAt: string;
-    text: string;
-  } | null>(null);
+  const typedAssistantQueuesRef = useRef<Record<string, TypedAssistantTask[]>>({});
+  const typedAssistantTimersRef = useRef<
+    Record<string, { timeoutId?: number; intervalId?: number } | undefined>
+  >({});
+  const [typedAssistantByThread, setTypedAssistantByThread] = useState<
+    Record<string, TypedAssistantState | undefined>
+  >({});
+
+  const makeNewThread = (targetAgentId: string, now = new Date().toISOString()): ChatThread => {
+    return {
+      id: newId("thread"),
+      agentId: targetAgentId,
+      title: "新会话",
+      createdAt: now,
+      updatedAt: now,
+      messages: [],
+      lastRun: {
+        id: newId("run"),
+        query: "",
+        createdAt: now,
+        steps: createInitialSteps(),
+      },
+    };
+  };
 
   const startNewThreadFromHome =
     !!(location.state as { from?: string; newThread?: boolean } | null)?.newThread &&
@@ -563,104 +603,191 @@ export default function AgentChatPage() {
     });
   };
 
-  const clearWelcomeTyping = () => {
-    const timers = welcomeTimersRef.current;
+  const clearTypedAssistantForThread = (
+    threadId: string,
+    opts?: { clearQueue?: boolean },
+  ) => {
+    const timers = typedAssistantTimersRef.current[threadId];
     if (timers?.timeoutId) window.clearTimeout(timers.timeoutId);
     if (timers?.intervalId) window.clearInterval(timers.intervalId);
-    welcomeTimersRef.current = null;
-    setWelcomeTyping(null);
+    delete typedAssistantTimersRef.current[threadId];
+
+    if (opts?.clearQueue !== false) {
+      delete typedAssistantQueuesRef.current[threadId];
+    }
+
+    setTypedAssistantByThread((prev) => {
+      if (!prev[threadId]) return prev;
+      const next = { ...prev };
+      delete next[threadId];
+      return next;
+    });
   };
 
-  const commitWelcomeMessage = (threadId: string, createdAt: string) => {
-    if (!agent || agent.id !== SITE_SELECTION_AGENT_ID) return;
-    const fullText = SITE_SELECTION_WELCOME_TEXT;
-
+  const commitAssistantMessage = (params: {
+    threadId: string;
+    messageId: string;
+    createdAt: string;
+    content: string;
+  }) => {
     setThreadsWithPersist((prev) =>
       prev.map((t) => {
-        if (t.id !== threadId) return t;
-        const alreadyHas = t.messages.some(
-          (m) => m.role === "assistant" && m.content === fullText,
-        );
-        if (alreadyHas) return t;
+        if (t.id !== params.threadId) return t;
+        if (t.messages.some((m) => m.id === params.messageId)) return t;
 
         const msg: ChatMessage = {
-          id: newId("msg"),
+          id: params.messageId,
           role: "assistant",
-          createdAt,
-          content: fullText,
+          createdAt: params.createdAt,
+          content: params.content,
         };
 
         const nextUpdatedAt =
-          t.updatedAt.localeCompare(createdAt) > 0 ? t.updatedAt : createdAt;
-
-        const nextMessages =
-          t.messages.length === 0 ? [msg] : [...t.messages, msg];
+          t.updatedAt.localeCompare(params.createdAt) > 0
+            ? t.updatedAt
+            : params.createdAt;
 
         return {
           ...t,
           updatedAt: nextUpdatedAt,
-          messages: nextMessages,
+          messages: [...t.messages, msg],
         };
       }),
     );
   };
 
-  const startWelcomeTyping = (threadId: string) => {
-    if (!agent || agent.id !== SITE_SELECTION_AGENT_ID) return;
-    if (welcomedThreadIdsRef.current.has(threadId)) return;
-    welcomedThreadIdsRef.current.add(threadId);
+  const startNextTypedAssistantMessage = (threadId: string) => {
+    if (typedAssistantTimersRef.current[threadId]) return;
+    const queue = typedAssistantQueuesRef.current[threadId];
+    if (!queue || queue.length === 0) return;
 
-    clearWelcomeTyping();
+    const task = queue.shift();
+    if (!task) return;
 
     const timeoutId = window.setTimeout(() => {
       const createdAt = new Date().toISOString();
       let idx = 0;
-      setWelcomeTyping({ threadId, createdAt, text: "" });
+
+      setTypedAssistantByThread((prev) => ({
+        ...prev,
+        [threadId]: {
+          threadId,
+          messageId: task.messageId,
+          createdAt,
+          fullText: task.fullText,
+          text: "",
+          dedupeKey: task.dedupeKey,
+        },
+      }));
 
       const intervalId = window.setInterval(() => {
-        const step = 1 + Math.round(Math.random()); // 1–2 chars
-        idx = Math.min(SITE_SELECTION_WELCOME_TEXT.length, idx + step);
-        const nextText = SITE_SELECTION_WELCOME_TEXT.slice(0, idx);
+        idx = Math.min(
+          task.fullText.length,
+          idx + randomInt(task.stepMin, task.stepMax),
+        );
+        const nextText = task.fullText.slice(0, idx);
 
-        setWelcomeTyping((prev) => {
-          if (!prev || prev.threadId !== threadId) return prev;
-          return { ...prev, text: nextText };
+        setTypedAssistantByThread((prev) => {
+          const current = prev[threadId];
+          if (!current || current.messageId !== task.messageId) return prev;
+          return {
+            ...prev,
+            [threadId]: {
+              ...current,
+              text: nextText,
+            },
+          };
         });
 
-        if (idx >= SITE_SELECTION_WELCOME_TEXT.length) {
+        if (idx >= task.fullText.length) {
           window.clearInterval(intervalId);
-          welcomeTimersRef.current = null;
-          setWelcomeTyping(null);
-          commitWelcomeMessage(threadId, createdAt);
+          delete typedAssistantTimersRef.current[threadId];
+
+          setTypedAssistantByThread((prev) => {
+            if (!prev[threadId]) return prev;
+            const next = { ...prev };
+            delete next[threadId];
+            return next;
+          });
+
+          commitAssistantMessage({
+            threadId,
+            messageId: task.messageId,
+            createdAt,
+            content: task.fullText,
+          });
+
+          startNextTypedAssistantMessage(threadId);
         }
-      }, 45);
+      }, task.tickMs);
 
-      welcomeTimersRef.current = { threadId, timeoutId, intervalId };
-    }, 500);
+      typedAssistantTimersRef.current[threadId] = { timeoutId, intervalId };
+    }, task.delayMs);
 
-    welcomeTimersRef.current = { threadId, timeoutId };
+    typedAssistantTimersRef.current[threadId] = { timeoutId };
+  };
+
+  const enqueueTypedAssistantMessage = (
+    task: Omit<TypedAssistantTask, "messageId"> & { messageId?: string },
+  ) => {
+    const messageId = task.messageId ?? newId("msg");
+
+    if (task.dedupeKey) {
+      const active = typedAssistantByThread[task.threadId];
+      if (active?.dedupeKey === task.dedupeKey) return;
+      const queued = typedAssistantQueuesRef.current[task.threadId]?.some(
+        (t) => t.dedupeKey === task.dedupeKey,
+      );
+      if (queued) return;
+    }
+
+    const queue = typedAssistantQueuesRef.current[task.threadId] ?? [];
+    queue.push({
+      threadId: task.threadId,
+      messageId,
+      fullText: task.fullText,
+      delayMs: task.delayMs,
+      tickMs: task.tickMs,
+      stepMin: task.stepMin,
+      stepMax: task.stepMax,
+      dedupeKey: task.dedupeKey,
+    });
+    typedAssistantQueuesRef.current[task.threadId] = queue;
+    startNextTypedAssistantMessage(task.threadId);
+  };
+
+  const deleteThread = (threadId: string) => {
+    const target = threads.find((t) => t.id === threadId);
+    if (!target) return;
+
+    const title = target.title?.trim() ? target.title.trim() : "未命名会话";
+    const ok = window.confirm(`确定删除会话「${title}」？\n此操作不可恢复。`);
+    if (!ok) return;
+
+    runControllersRef.current[threadId]?.abort();
+    delete runControllersRef.current[threadId];
+    clearTypedAssistantForThread(threadId);
+
+    let nextThreads = threads.filter((t) => t.id !== threadId);
+    let nextActiveThreadId = activeThreadId;
+
+    if (activeThreadId === threadId) {
+      nextActiveThreadId = nextThreads[0]?.id ?? null;
+    }
+
+    if (nextThreads.length === 0 && agentId) {
+      const thread = makeNewThread(agentId);
+      nextThreads = [thread];
+      nextActiveThreadId = thread.id;
+    }
+
+    setThreads(nextThreads);
+    if (agentId) saveAgentThreads(agentId, nextThreads);
+    setActiveThreadId(nextActiveThreadId);
   };
 
   useEffect(() => {
     if (!agentId) return;
-    const makeNewThread = (targetAgentId: string): ChatThread => {
-      const now = new Date().toISOString();
-      return {
-        id: newId("thread"),
-        agentId: targetAgentId,
-        title: "新会话",
-        createdAt: now,
-        updatedAt: now,
-        messages: [],
-        lastRun: {
-          id: newId("run"),
-          query: "",
-          createdAt: now,
-          steps: createInitialSteps(),
-        },
-      };
-    };
-
     const loaded = loadAgentThreads(agentId);
     if (loaded.length === 0) {
       const thread = makeNewThread(agentId);
@@ -696,7 +823,10 @@ export default function AgentChatPage() {
   useEffect(() => {
     return () => {
       Object.values(runControllersRef.current).forEach((c) => c?.abort());
-      clearWelcomeTyping();
+      Object.values(typedAssistantTimersRef.current).forEach((timers) => {
+        if (timers?.timeoutId) window.clearTimeout(timers.timeoutId);
+        if (timers?.intervalId) window.clearInterval(timers.intervalId);
+      });
     };
   }, []);
 
@@ -706,26 +836,20 @@ export default function AgentChatPage() {
     if (!activeThread) return;
     if (activeThread.messages.length > 0) return;
 
-    startWelcomeTyping(activeThread.id);
+    enqueueTypedAssistantMessage({
+      threadId: activeThread.id,
+      fullText: SITE_SELECTION_WELCOME_TEXT,
+      delayMs: 500,
+      tickMs: 45,
+      stepMin: 1,
+      stepMax: 2,
+      dedupeKey: "welcome",
+    });
   }, [agent, activeThread?.id, activeThread?.messages.length]);
 
   const createThread = () => {
     if (!agentId) return;
-    const now = new Date().toISOString();
-    const thread: ChatThread = {
-      id: newId("thread"),
-      agentId,
-      title: "新会话",
-      createdAt: now,
-      updatedAt: now,
-      messages: [],
-      lastRun: {
-        id: newId("run"),
-        query: "",
-        createdAt: now,
-        steps: createInitialSteps(),
-      },
-    };
+    const thread = makeNewThread(agentId);
 
     setThreadsWithPersist((prev) => [thread, ...prev]);
     setActiveThreadId(thread.id);
@@ -816,22 +940,24 @@ export default function AgentChatPage() {
         attachments: params.attachments,
         steps: t.lastRun.steps.map((s) => ({ ...s, status: "done" })),
       });
-      const assistantMessage: ChatMessage = {
-        id: newId("msg"),
-        role: "assistant",
-        createdAt: report.createdAt,
-        content: "分析报告已生成：你可以在右侧查看报告与图表，并选择导出格式。",
-      };
       return {
         ...t,
         updatedAt: report.createdAt,
-        messages: [...t.messages, assistantMessage],
         lastRun: {
           ...t.lastRun,
           steps: t.lastRun.steps.map((s) => ({ ...s, status: "done" })),
           report,
         },
       };
+    });
+
+    enqueueTypedAssistantMessage({
+      threadId: params.threadId,
+      fullText: "分析报告已生成：你可以在右侧查看报告与图表，并选择导出格式。",
+      delayMs: 0,
+      tickMs: 32,
+      stepMin: 1,
+      stepMax: 2,
     });
   };
 
@@ -842,9 +968,6 @@ export default function AgentChatPage() {
     if (!text) return;
 
     const now = new Date().toISOString();
-    if (agent.id === SITE_SELECTION_AGENT_ID && activeThread.messages.length === 0) {
-      startWelcomeTyping(activeThread.id);
-    }
     const attachments: AttachmentMeta[] = pendingFiles.map((f) => ({
       id: newId("att"),
       name: f.name,
@@ -860,13 +983,6 @@ export default function AgentChatPage() {
       content: text,
       attachments: attachments.length > 0 ? attachments : undefined,
     };
-    const ack: ChatMessage = {
-      id: newId("msg"),
-      role: "assistant",
-      createdAt: now,
-      content:
-        "已收到你的 query，正在运行：GIS定位、资源分析 Agent、交通分析、市场分析、竞品分析、政策合规、附件解析。",
-    };
 
     updateThread(activeThread.id, (t) => {
       const nextTitle = t.title === "新会话" ? text.slice(0, 16) : t.title;
@@ -874,7 +990,7 @@ export default function AgentChatPage() {
         ...t,
         title: nextTitle,
         updatedAt: now,
-        messages: [...t.messages, userMessage, ack],
+        messages: [...t.messages, userMessage],
         lastRun: {
           id: runId,
           query: text,
@@ -883,6 +999,16 @@ export default function AgentChatPage() {
           report: undefined,
         },
       };
+    });
+
+    enqueueTypedAssistantMessage({
+      threadId: activeThread.id,
+      fullText:
+        "已收到你的 query，正在运行：GIS定位、资源分析 Agent、交通分析、市场分析、竞品分析、政策合规、附件解析。",
+      delayMs: 0,
+      tickMs: 32,
+      stepMin: 1,
+      stepMax: 2,
     });
 
     setDraft("");
@@ -898,14 +1024,16 @@ export default function AgentChatPage() {
   };
 
   const messageEndRef = useRef<HTMLDivElement | null>(null);
+  const activeTyping = activeThreadId
+    ? typedAssistantByThread[activeThreadId]
+    : undefined;
   useEffect(() => {
     messageEndRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [activeThread?.messages.length]);
   useEffect(() => {
-    if (!welcomeTyping) return;
-    if (welcomeTyping.threadId !== activeThreadId) return;
+    if (!activeTyping) return;
     messageEndRef.current?.scrollIntoView({ behavior: "auto" });
-  }, [welcomeTyping?.text, welcomeTyping?.threadId, activeThreadId]);
+  }, [activeTyping?.text, activeThreadId]);
 
   if (!agentId) {
     return <div className="p-6">缺少 agentId。</div>;
@@ -1037,32 +1165,50 @@ export default function AgentChatPage() {
               ) : (
                 <div className="space-y-1">
                   {sortedThreads.map((t) => (
-                    <button
-                      key={t.id}
-                      type="button"
-                      className={cn(
-                        "w-full rounded-lg px-3 py-2 text-left transition",
-                        "hover:bg-accent",
-                        t.id === activeThreadId
-                          ? "bg-accent text-accent-foreground"
-                          : "text-foreground",
-                      )}
-                      onClick={() => setActiveThreadId(t.id)}
-                    >
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0">
-                          <div className="truncate text-sm font-medium">
-                            {t.title || "（未命名会话）"}
+                    <div key={t.id} className="group flex items-stretch gap-1">
+                      <button
+                        type="button"
+                        className={cn(
+                          "flex-1 rounded-lg px-3 py-2 text-left transition",
+                          "hover:bg-accent",
+                          t.id === activeThreadId
+                            ? "bg-accent text-accent-foreground"
+                            : "text-foreground",
+                        )}
+                        onClick={() => setActiveThreadId(t.id)}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="truncate text-sm font-medium">
+                              {t.title || "（未命名会话）"}
+                            </div>
+                            <div className="mt-0.5 truncate text-xs text-muted-foreground">
+                              {t.messages[t.messages.length - 1]?.content ?? "无消息"}
+                            </div>
                           </div>
-                          <div className="mt-0.5 truncate text-xs text-muted-foreground">
-                            {t.messages[t.messages.length - 1]?.content ?? "无消息"}
+                          <div className="shrink-0 text-xs text-muted-foreground">
+                            {formatDateTime(t.updatedAt)}
                           </div>
                         </div>
-                        <div className="shrink-0 text-xs text-muted-foreground">
-                          {formatDateTime(t.updatedAt)}
-                        </div>
-                      </div>
-                    </button>
+                      </button>
+                      <Button
+                        size="icon"
+                        variant="ghost"
+                        className={cn(
+                          "h-auto w-8 self-stretch",
+                          "opacity-0 group-hover:opacity-100 focus-visible:opacity-100",
+                        )}
+                        aria-label="删除会话"
+                        title="删除会话"
+                        onClick={(e) => {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          deleteThread(t.id);
+                        }}
+                      >
+                        <Trash2 className="size-4" />
+                      </Button>
+                    </div>
                   ))}
                 </div>
               )}
@@ -1078,15 +1224,15 @@ export default function AgentChatPage() {
             </div>
           </div>
           <Separator />
-          <ScrollArea className="h-[calc(100vh-260px)]">
-            <div className="space-y-3 p-4">
-              {activeThread?.messages.map((m) => <MessageBubble key={m.id} message={m} />)}
-              {welcomeTyping && activeThread && welcomeTyping.threadId === activeThread.id ? (
-                <TypingBubble text={welcomeTyping.text} createdAt={welcomeTyping.createdAt} />
-              ) : null}
-              <div ref={messageEndRef} />
-            </div>
-          </ScrollArea>
+	          <ScrollArea className="h-[calc(100vh-260px)]">
+	            <div className="space-y-3 p-4">
+	              {activeThread?.messages.map((m) => <MessageBubble key={m.id} message={m} />)}
+	              {activeThread && activeTyping && activeTyping.threadId === activeThread.id ? (
+	                <TypingBubble text={activeTyping.text} createdAt={activeTyping.createdAt} />
+	              ) : null}
+	              <div ref={messageEndRef} />
+	            </div>
+	          </ScrollArea>
           <Separator />
 
           <div className="p-3">
